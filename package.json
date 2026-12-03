@@ -1,0 +1,37 @@
+{
+  "name": "pi-compact-tools",
+  "version": "1.0.0",
+  "description": "Collapse every Pi tool call to a single line and show how long the current task has been running.",
+  "type": "module",
+  "license": "MIT",
+  "author": "wangtianque",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "tui",
+    "tool-rendering"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wangtianque/pi-compact-tools.git"
+  },
+  "homepage": "https://github.com/wangtianque/pi-compact-tools#readme",
+  "bugs": {
+    "url": "https://github.com/wangtianque/pi-compact-tools/issues"
+  },
+  "files": [
+    "compact-tools.ts",
+    "turn-timer.ts",
+    "README.md",
+    "LICENSE",
+    "images"
+  ],
+  "pi": {
+    "extensions": [
+      "./compact-tools.ts",
+      "./turn-timer.ts"
+    ],
+    "image": "https://raw.githubusercontent.com/wangtianque/pi-compact-tools/main/images/after.png"
+  }
+}
