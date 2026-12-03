@@ -10,8 +10,11 @@
  *
  *     Thinking... 12s
  *
- *   Only the newest assistant row is touched, so earlier rows keep their normal
- *   label instead of all showing the same number.
+ *   Only the newest assistant row is touched while a run is live, so earlier
+ *   rows never all show the same number.
+ *
+ * - Thinking time is stored on the assistant message itself (`thinkingMs`), so
+ *   reopening a session restores each row's own number instead of losing it.
  *
  * "Task" is one user request: `agent_start` until `agent_settled`, so retries,
  * compaction and queued follow-ups stay inside the same timing. Thinking time
@@ -19,15 +22,15 @@
  *
  * Cost model — this ticks once per second in a live transcript:
  *
- * - Only four events are handled; tool events are ignored entirely.
+ * - Only five events are handled; tool events are ignored entirely.
  * - The status component is created once per session; a tick only replaces its
  *   text and requests a render, so Pi never rebuilds the widget tree.
  * - Nothing is written when the rendered text did not change.
  * - The thinking label is written only while a thinking span runs (and once when
  *   it ends). It goes through the newest message component, never through
  *   `ctx.ui.setHiddenThinkingLabel`, which would rewrite every row at once.
- * - Locating that row walks the component tree from the end and stops at the
- *   first message, so the walk is short.
+ * - Restoring history happens once per session, on a short bounded retry while
+ *   Pi builds the transcript, and only writes rows that carry a stored value.
  * - Handlers are synchronous and return early: `message_update` fires once per
  *   streamed token and only two of its types touch state.
  * - The 1s ticker exists only while a task runs and is cleared when it settles.
@@ -40,9 +43,34 @@ const TICK_MS = 1000;
 /** Pi's default label for hidden thinking rows. */
 const THINKING_LABEL = 'Thinking...';
 const MAX_TREE_DEPTH = 12;
+/** Assistant messages carry their own thinking time under this field. */
+const THINKING_FIELD = 'thinkingMs';
+/** Bounded retry while Pi assembles the transcript after a session loads. */
+const RESTORE_ATTEMPTS = 12;
+const RESTORE_DELAY_MS = 400;
 
 interface ThinkingRow {
   setHiddenThinkingLabel(label: string | undefined): void;
+  lastMessage?: { [THINKING_FIELD]?: number };
+}
+
+/** Stored thinking time per assistant message, in session order. */
+function readStoredThinking(ctx: ExtensionContext): number[] {
+  const stored: number[] = [];
+  try {
+    for (const entry of ctx.sessionManager.getEntries()) {
+      const record = entry as {
+        type?: string;
+        message?: { role?: string; [THINKING_FIELD]?: number };
+      };
+      if (record.type !== 'message' || record.message?.role !== 'assistant') continue;
+      const ms = record.message[THINKING_FIELD];
+      stored.push(typeof ms === 'number' && ms > 0 ? ms : 0);
+    }
+  } catch {
+    return [];
+  }
+  return stored;
 }
 
 function formatElapsed(ms: number): string {
@@ -75,14 +103,31 @@ function findNewestThinkingRow(node: unknown, depth = 0): ThinkingRow | undefine
   return undefined;
 }
 
+/** Every assistant message component, in transcript order. */
+function collectThinkingRows(node: unknown, out: ThinkingRow[], depth = 0): void {
+  if (!node || depth > MAX_TREE_DEPTH) return;
+  try {
+    const candidate = node as ThinkingRow & { children?: unknown };
+    if (typeof candidate.setHiddenThinkingLabel === 'function') {
+      out.push(candidate);
+      return;
+    }
+    const children = candidate.children;
+    if (!Array.isArray(children)) return;
+    for (const child of children) collectThinkingRows(child, out, depth + 1);
+  } catch {
+    // Same as above: a layout we cannot read simply loses the restore.
+  }
+}
+
 export default function (pi: ExtensionAPI) {
   let ctxRef: ExtensionContext | undefined;
   /** Start of the current task, undefined until the first run begins. */
   let startedAt: number | undefined;
-  /** Accumulated thinking time of finished thinking spans in this task. */
-  let thinkingMs = 0;
   /** Start of the thinking span in progress, if any. */
   let thinkingStartedAt: number | undefined;
+  /** Thinking time of the assistant message currently streaming. */
+  let messageThinkingMs = 0;
   /** True once Pi will not continue automatically, so the next run starts a new task. */
   let settled = true;
   /** Frozen duration of the finished task, so the summary stops counting. */
@@ -97,6 +142,9 @@ export default function (pi: ExtensionAPI) {
   /** The assistant row whose thinking label we own, and the last label written. */
   let activeRow: ThinkingRow | undefined;
   let activeLabel = '';
+  /** History restore state. */
+  let restored = false;
+  let restoreAttempts = 0;
 
   const stopTicker = (): void => {
     if (timer !== undefined) {
@@ -105,17 +153,19 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  /** Create the widget component once; it is what gives us the component tree. */
+  const ensureWidget = (ctx: ExtensionContext): void => {
+    if (line !== undefined) return;
+    ctx.ui.setWidget(WIDGET_KEY, (tui) => {
+      widgetTui = tui;
+      line = new Text('', 1, 0);
+      return line;
+    });
+  };
+
   const writeTaskLine = (ctx: ExtensionContext, text: string): void => {
-    if (line === undefined) {
-      // Create the component once; later ticks only call setText on it.
-      ctx.ui.setWidget(WIDGET_KEY, (tui) => {
-        widgetTui = tui;
-        line = new Text('', 1, 0);
-        return line;
-      });
-      if (line === undefined) return;
-      rendered = '';
-    }
+    ensureWidget(ctx);
+    if (line === undefined) return;
     if (text === rendered) return;
     rendered = text;
     line.setText(text);
@@ -141,6 +191,41 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  /** Put each stored thinking duration back on its own row after a session loads. */
+  const restoreHistory = (): void => {
+    if (restored || widgetTui === undefined) return;
+    const rows: ThinkingRow[] = [];
+    collectThinkingRows(widgetTui, rows);
+    if (rows.length === 0) return;
+    // Rows rebuilt from the session already carry the field; after `/reload` the
+    // components are reused, so fall back to the session entries in that case.
+    const fromSession = ctxRef === undefined ? [] : readStoredThinking(ctxRef);
+    const aligned = fromSession.length === rows.length ? fromSession : [];
+    rows.forEach((row, index) => {
+      const onRow = row.lastMessage?.[THINKING_FIELD];
+      const ms = typeof onRow === 'number' ? onRow : aligned[index];
+      if (typeof ms !== 'number' || ms <= 0) return;
+      try {
+        row.setHiddenThinkingLabel(`${THINKING_LABEL} ${formatElapsed(ms)}`);
+      } catch {
+        // Ignore a single row that refuses the label.
+      }
+    });
+    restored = true;
+  };
+
+  const scheduleRestore = (): void => {
+    if (restored) return;
+    restoreAttempts = 1;
+    const attempt = (): void => {
+      restoreHistory();
+      if (restored || restoreAttempts >= RESTORE_ATTEMPTS) return;
+      restoreAttempts += 1;
+      setTimeout(attempt, RESTORE_DELAY_MS).unref?.();
+    };
+    setTimeout(attempt, RESTORE_DELAY_MS).unref?.();
+  };
+
   const paint = (running: boolean): void => {
     const ctx = ctxRef;
     if (!ctx?.hasUI || startedAt === undefined) return;
@@ -162,13 +247,13 @@ export default function (pi: ExtensionAPI) {
     (timer as { unref?: () => void }).unref?.();
   };
 
-  /** Close the thinking span in progress and freeze its duration on that row. */
-  const settleThinking = (): void => {
-    if (thinkingStartedAt === undefined) return;
+  /** Close the thinking span in progress and account for it. */
+  const closeThinkingSpan = (): number | undefined => {
+    if (thinkingStartedAt === undefined) return undefined;
     const span = Date.now() - thinkingStartedAt;
-    thinkingMs += span;
     thinkingStartedAt = undefined;
-    writeThinkingLabel(`${THINKING_LABEL} ${formatElapsed(span)}`);
+    messageThinkingMs += span;
+    return span;
   };
 
   pi.on('session_start', (_event, ctx) => {
@@ -176,14 +261,20 @@ export default function (pi: ExtensionAPI) {
     startedAt = undefined;
     settled = true;
     thinkingStartedAt = undefined;
-    thinkingMs = 0;
+    messageThinkingMs = 0;
     rendered = '';
     activeRow = undefined;
     activeLabel = '';
     line = undefined;
     widgetTui = undefined;
+    restored = false;
+    restoreAttempts = 0;
     stopTicker();
-    if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
+    if (!ctx.hasUI) return;
+    ctx.ui.setWidget(WIDGET_KEY, undefined);
+    // Grab the component tree now so stored thinking times can be restored.
+    ensureWidget(ctx);
+    scheduleRestore();
   });
 
   pi.on('agent_start', (_event, ctx) => {
@@ -191,14 +282,19 @@ export default function (pi: ExtensionAPI) {
     if (settled) {
       // A new task: reset the counters.
       startedAt = Date.now();
-      thinkingMs = 0;
       thinkingStartedAt = undefined;
+      messageThinkingMs = 0;
       taskElapsedMs = 0;
       settled = false;
       rendered = '';
     }
     paint(true);
     startTicker();
+  });
+
+  pi.on('message_start', (event) => {
+    const message = (event as { message?: { role?: string } }).message;
+    if (message?.role === 'assistant') messageThinkingMs = 0;
   });
 
   pi.on('message_update', (event, ctx) => {
@@ -214,14 +310,28 @@ export default function (pi: ExtensionAPI) {
     if (type === 'thinking_end') {
       if (thinkingStartedAt === undefined) return;
       ctxRef = ctx;
-      settleThinking();
+      const span = closeThinkingSpan();
+      if (span !== undefined) writeThinkingLabel(`${THINKING_LABEL} ${formatElapsed(span)}`);
     }
+  });
+
+  pi.on('message_end', (event) => {
+    const message = (event as { message?: { role?: string } }).message;
+    if (message?.role !== 'assistant') return;
+    const thinkingMs = Math.round(messageThinkingMs);
+    messageThinkingMs = 0;
+    if (thinkingMs <= 0) return;
+    // Stored on the message itself, so reopening the session restores the row.
+    return {
+      message: { ...(message as object), [THINKING_FIELD]: thinkingMs },
+    } as { message: typeof message };
   });
 
   pi.on('agent_settled', (event, ctx) => {
     if (settled) return;
     ctxRef = ctx;
-    settleThinking();
+    const span = closeThinkingSpan();
+    if (span !== undefined) writeThinkingLabel(`${THINKING_LABEL} ${formatElapsed(span)}`);
     taskElapsedMs = startedAt !== undefined ? Date.now() - startedAt : 0;
     settled = true;
     stopTicker();
