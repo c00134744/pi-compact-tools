@@ -63,6 +63,10 @@ pi install git:github.com/wangtianque/pi-compact-tools
 
 或者把 `compact-tools.ts`、`turn-timer.ts` 放进 `~/.pi/agent/extensions/`，重启 Pi 或执行 `/reload`。
 
+## Community
+
+Shared in the [LINUX DO](https://linux.do) community (开发调优, tag 开源推广).
+
 ## License
 
 MIT
