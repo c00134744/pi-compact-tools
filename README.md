@@ -28,7 +28,7 @@ Collapsed, a call is one line: a status mark, the tool name, the first meaningfu
 
 A failed call adds one line with the first line of the error. Everything else stays hidden until you press the expand key (`app.tools.expand`): then you get the arguments (up to 12 lines) and the output (up to 200 lines, with a `… (N more lines)` tail).
 
-`Thinking... 12s` belongs to the row that is thinking; when thinking stops, that row keeps its final number. `已执行 59s` sits under the last reply and counts the whole task — one user request, from the moment the agent starts until Pi settles, so retries and compaction stay inside it. Both stop when the run ends.
+`Thinking... 12s` belongs to the row that is thinking; when thinking stops, that row keeps its final number. The number is stored on the assistant message itself, so reopening the session restores each row's own value (only for messages recorded after this extension was installed). `已执行 59s` sits under the last reply and counts the whole task — one user request, from the moment the agent starts until Pi settles, so retries and compaction stay inside it. Both stop when the run ends.
 
 ## How
 
@@ -53,7 +53,7 @@ Pi 默认把每次工具调用画成一个带留白的背景块：读个文件�
 
 - 折叠状态：状态、工具名、关键参数、耗时，一行。失败时多一行错误首行。
 - 按 Pi 的展开键（`app.tools.expand`）看完整参数（12 行内）和输出（200 行内）。
-- `Thinking... 12s` 只出现在正在思考的那一条上，停止后保留最终秒数；`已执行 59s` 在最后一条回答下面，按"一次提问到 Pi 完全结束"计时。
+- `Thinking... 12s` 只出现在正在思考的那一条上，停止后保留最终秒数，而且这个秒数存在消息里，重进会话也能按各自的值得回来（仅限装了扩展之后产生的消息）；`已执行 59s` 在最后一条回答下面，按"一次提问到 Pi 完全结束"计时。
 
 安装：
 
