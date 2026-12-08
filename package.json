@@ -1,7 +1,7 @@
 {
   "name": "pi-compact-tools",
-  "version": "1.0.0",
-  "description": "Collapse every Pi tool call to a single line and show how long the current task has been running.",
+  "version": "1.1.0",
+  "description": "Collapse every Pi tool call to a single line with that call's own duration, and count the thinking time of each row.",
   "type": "module",
   "license": "MIT",
   "author": "wangtianque",
