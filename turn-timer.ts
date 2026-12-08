@@ -1,42 +1,38 @@
 /**
- * Task and thinking timers.
+ * Thinking timer.
  *
- * - One line under the last reply counts the task:
- *
- *     已执行 59s
- *
- * - The hidden thinking row counts its own elapsed time and keeps the final
- *   value:
+ * The hidden thinking row counts its own elapsed time and keeps the final value:
  *
  *     Thinking... 12s
  *
- *   Only the newest assistant row is touched while a run is live, so earlier
- *   rows never all show the same number.
+ * Only the newest assistant row is touched while a run is live, so earlier rows
+ * never all show the same number. Thinking time is stored on the assistant
+ * message itself (`thinkingMs`), so reopening a session restores each row's own
+ * number instead of losing it.
  *
- * - Thinking time is stored on the assistant message itself (`thinkingMs`), so
- *   reopening a session restores each row's own number instead of losing it.
+ * There is deliberately no task total. The per-tool duration on each call line
+ * (`compact-tools.ts`) is the only other timer this package draws, and open-tui
+ * already reports the whole turn, so a second counter for it would only be a
+ * line that can disagree with the one in the footer.
  *
- * "Task" is one user request: `agent_start` until `agent_settled`, so retries,
- * compaction and queued follow-ups stay inside the same timing. Thinking time
- * comes from the assistant stream's `thinking_start` / `thinking_end` events.
+ * Cost model — this ticks once per second, and only while a thinking span runs:
  *
- * Cost model — this ticks once per second in a live transcript:
- *
- * - Only five events are handled; tool events are ignored entirely.
- * - The status component is created once per session; a tick only replaces its
- *   text and requests a render, so Pi never rebuilds the widget tree.
- * - Nothing is written when the rendered text did not change.
- * - The thinking label is written only while a thinking span runs (and once when
- *   it ends). It goes through the newest message component, never through
+ * - The widget slot stays registered with an empty container. Pi hands the TUI
+ *   (and with it the transcript tree) to the widget factory, which is the only
+ *   way to reach a single assistant row; an empty container draws no line.
+ * - A tick only replaces the label of the newest assistant row and requests a
+ *   render; nothing is written when the label did not change.
+ * - The thinking label goes through the newest message component, never through
  *   `ctx.ui.setHiddenThinkingLabel`, which would rewrite every row at once.
  * - Restoring history happens once per session, on a short bounded retry while
  *   Pi builds the transcript, and only writes rows that carry a stored value.
  * - Handlers are synchronous and return early: `message_update` fires once per
  *   streamed token and only two of its types touch state.
- * - The 1s ticker exists only while a task runs and is cleared when it settles.
+ * - The 1s ticker is created on `thinking_start` and cleared on `thinking_end`,
+ *   settle and shutdown, so an idle session costs nothing.
  */
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { Text, type TUI } from '@earendil-works/pi-tui';
+import { Container, type TUI } from '@earendil-works/pi-tui';
 
 const WIDGET_KEY = 'pi-turn-timer';
 const TICK_MS = 1000;
@@ -120,28 +116,34 @@ function collectThinkingRows(node: unknown, out: ThinkingRow[], depth = 0): void
   }
 }
 
+/**
+ * A host that can hand over a real transcript tree. Pi Web calls widget factories
+ * with a TUI-shaped stub that has a terminal but no children and no way to walk
+ * them, so only this check separates it from the interactive TUI.
+ */
+function canWalkTranscript(tui: unknown): boolean {
+  const candidate = tui as { children?: unknown; addChild?: unknown } | undefined;
+  return candidate !== undefined && candidate !== null
+    && Array.isArray(candidate.children) && typeof candidate.addChild === 'function';
+}
+
 export default function (pi: ExtensionAPI) {
   let ctxRef: ExtensionContext | undefined;
-  /** Start of the current task, undefined until the first run begins. */
-  let startedAt: number | undefined;
   /** Start of the thinking span in progress, if any. */
   let thinkingStartedAt: number | undefined;
   /** Thinking time of the assistant message currently streaming. */
   let messageThinkingMs = 0;
-  /** True once Pi will not continue automatically, so the next run starts a new task. */
-  let settled = true;
-  /** Frozen duration of the finished task, so the summary stops counting. */
-  let taskElapsedMs = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
 
-  /** Widget component, reused for the whole session instead of being rebuilt per tick. */
-  let line: Text | undefined;
+  /** TUI reference, taken from the widget factory so the transcript can be walked. */
   let widgetTui: TUI | undefined;
-  /** Last line handed to the component, so unchanged ticks stay free. */
-  let rendered = '';
+  /** The empty component that holds the widget slot open, reused per session. */
+  let holder: Container | undefined;
   /** The assistant row whose thinking label we own, and the last label written. */
   let activeRow: ThinkingRow | undefined;
   let activeLabel = '';
+  /** True once the host turned out to have no transcript to walk; never ask again. */
+  let declined = false;
   /** History restore state. */
   let restored = false;
   let restoreAttempts = 0;
@@ -153,23 +155,24 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  /** Create the widget component once; it is what gives us the component tree. */
+  /**
+   * Hold the widget slot open just to receive the TUI. The component renders no
+   * lines, so the area above the editor looks exactly as it does without us.
+   * A host without a transcript (Pi Web) gets the slot withdrawn in the same turn,
+   * because it draws and titles a card for every widget key it is given.
+   */
   const ensureWidget = (ctx: ExtensionContext): void => {
-    if (line !== undefined) return;
+    if (widgetTui !== undefined || declined) return;
+    const component = (holder ??= new Container());
     ctx.ui.setWidget(WIDGET_KEY, (tui) => {
-      widgetTui = tui;
-      line = new Text('', 1, 0);
-      return line;
+      if (canWalkTranscript(tui)) {
+        widgetTui = tui;
+        return component;
+      }
+      declined = true;
+      ctx.ui.setWidget(WIDGET_KEY, undefined);
+      return component;
     });
-  };
-
-  const writeTaskLine = (ctx: ExtensionContext, text: string): void => {
-    ensureWidget(ctx);
-    if (line === undefined) return;
-    if (text === rendered) return;
-    rendered = text;
-    line.setText(text);
-    widgetTui?.requestRender();
   };
 
   /** Write the countdown on the newest assistant row only. */
@@ -185,6 +188,8 @@ export default function (pi: ExtensionAPI) {
     activeLabel = text;
     try {
       row.setHiddenThinkingLabel(text);
+      // The row rewrites its content silently, so the frame is requested here.
+      widgetTui.requestRender();
     } catch {
       activeRow = undefined;
       activeLabel = '';
@@ -212,6 +217,7 @@ export default function (pi: ExtensionAPI) {
       }
     });
     restored = true;
+    widgetTui.requestRender();
   };
 
   const scheduleRestore = (): void => {
@@ -226,24 +232,15 @@ export default function (pi: ExtensionAPI) {
     setTimeout(attempt, RESTORE_DELAY_MS).unref?.();
   };
 
-  const paint = (running: boolean): void => {
-    const ctx = ctxRef;
-    if (!ctx?.hasUI || startedAt === undefined) return;
-    const now = Date.now();
-    writeTaskLine(
-      ctx,
-      ctx.ui.theme.fg('dim', `已执行 ${formatElapsed(running ? now - startedAt : taskElapsedMs)}`),
-    );
-
-    // The row that is currently thinking carries its live countdown.
-    if (thinkingStartedAt !== undefined) {
-      writeThinkingLabel(`${THINKING_LABEL} ${formatElapsed(now - thinkingStartedAt)}`);
-    }
+  /** Repaint the countdown of the span in progress. */
+  const paint = (): void => {
+    if (thinkingStartedAt === undefined) return;
+    writeThinkingLabel(`${THINKING_LABEL} ${formatElapsed(Date.now() - thinkingStartedAt)}`);
   };
 
   const startTicker = (): void => {
     stopTicker();
-    timer = setInterval(() => paint(true), TICK_MS);
+    timer = setInterval(paint, TICK_MS);
     (timer as { unref?: () => void }).unref?.();
   };
 
@@ -258,15 +255,13 @@ export default function (pi: ExtensionAPI) {
 
   pi.on('session_start', (_event, ctx) => {
     ctxRef = ctx;
-    startedAt = undefined;
-    settled = true;
     thinkingStartedAt = undefined;
     messageThinkingMs = 0;
-    rendered = '';
     activeRow = undefined;
     activeLabel = '';
-    line = undefined;
+    holder = undefined;
     widgetTui = undefined;
+    declined = false;
     restored = false;
     restoreAttempts = 0;
     stopTicker();
@@ -279,17 +274,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on('agent_start', (_event, ctx) => {
     ctxRef = ctx;
-    if (settled) {
-      // A new task: reset the counters.
-      startedAt = Date.now();
-      thinkingStartedAt = undefined;
-      messageThinkingMs = 0;
-      taskElapsedMs = 0;
-      settled = false;
-      rendered = '';
-    }
-    paint(true);
-    startTicker();
+    ensureWidget(ctx);
   });
 
   pi.on('message_start', (event) => {
@@ -304,13 +289,16 @@ export default function (pi: ExtensionAPI) {
       if (thinkingStartedAt !== undefined) return;
       thinkingStartedAt = Date.now();
       ctxRef = ctx;
-      paint(true);
+      ensureWidget(ctx);
+      startTicker();
+      paint();
       return;
     }
     if (type === 'thinking_end') {
       if (thinkingStartedAt === undefined) return;
       ctxRef = ctx;
       const span = closeThinkingSpan();
+      stopTicker();
       if (span !== undefined) writeThinkingLabel(`${THINKING_LABEL} ${formatElapsed(span)}`);
     }
   });
@@ -327,20 +315,16 @@ export default function (pi: ExtensionAPI) {
     } as { message: typeof message };
   });
 
-  pi.on('agent_settled', (event, ctx) => {
-    if (settled) return;
-    ctxRef = ctx;
+  pi.on('agent_settled', () => {
+    // A span still open here never got its `thinking_end` (error, abort, compaction).
     const span = closeThinkingSpan();
-    if (span !== undefined) writeThinkingLabel(`${THINKING_LABEL} ${formatElapsed(span)}`);
-    taskElapsedMs = startedAt !== undefined ? Date.now() - startedAt : 0;
-    settled = true;
     stopTicker();
-    paint(false);
+    if (span !== undefined) writeThinkingLabel(`${THINKING_LABEL} ${formatElapsed(span)}`);
   });
 
   pi.on('session_shutdown', () => {
     stopTicker();
-    line = undefined;
+    holder = undefined;
     widgetTui = undefined;
     activeRow = undefined;
     activeLabel = '';
