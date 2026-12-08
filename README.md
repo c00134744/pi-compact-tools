@@ -9,7 +9,7 @@ In that screenshot each `✓` / `✗` line is one tool call with its duration, a
 ## Install
 
 ```bash
-pi install git:github.com/wangtianque/pi-compact-tools
+pi install git:github.com/c00134744/pi-compact-tools
 ```
 
 Or drop `compact-tools.ts` and `turn-timer.ts` into `~/.pi/agent/extensions/` and restart Pi (or run `/reload`).
@@ -62,7 +62,7 @@ Pi 默认把每次工具调用画成一个带留白的背景块：读个文件�
 安装：
 
 ```bash
-pi install git:github.com/wangtianque/pi-compact-tools
+pi install git:github.com/c00134744/pi-compact-tools
 ```
 
 或者把 `compact-tools.ts`、`turn-timer.ts` 放进 `~/.pi/agent/extensions/`，重启 Pi 或执行 `/reload`。
